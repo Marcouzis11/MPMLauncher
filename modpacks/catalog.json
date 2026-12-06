@@ -1,0 +1,13 @@
+[
+  {
+    "id": "cobbleverse",
+    "name": "COBBLEVERSE",
+    "version": "1.8.1-CF",
+    "minecraft": "1.21.1",
+    "loader": "Fabric 0.19.5",
+    "sha256": "9ff8fed81359730bac959df0ac49fa36ceea67dc9327c26260fa92babcb53134",
+    "git_blob_sha1": "a747c710228b77dd9e3e337dbd37fb4fd1fa62e7",
+    "url": "https://srv921711.hstgr.cloud/modpacks/cobbleverse-1.8.1-cf.zip",
+    "logo": "https://srv921711.hstgr.cloud/modpacks/cobbleverse.png"
+  }
+]
