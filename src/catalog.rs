@@ -1,10 +1,11 @@
-use crate::{files, network, pack};
+use crate::{files, language::Message, network, pack};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use ureq::Agent;
 
@@ -12,6 +13,7 @@ const DIRECTORY: &str =
     "https://api.github.com/repos/Marcouzis11/MPMLauncher/contents/modpacks?ref=main";
 const REPO: &str = "https://raw.githubusercontent.com/Marcouzis11/MPMLauncher/main/modpacks";
 const VPS_CATALOG: &str = "https://srv921711.hstgr.cloud/modpacks/catalog.json";
+const VPS_PACKS: &str = "https://srv921711.hstgr.cloud/modpacks/";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ArchivePolicy {
@@ -29,6 +31,8 @@ pub struct Entry {
     pub minecraft: String,
     #[serde(default)]
     pub loader: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_ram_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -37,6 +41,8 @@ pub struct Entry {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gallery: Vec<String>,
     #[serde(skip)]
     pub installed_only: bool,
     #[serde(skip)]
@@ -44,6 +50,30 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn recommended_ram(&self) -> Option<u32> {
+        self.recommended_ram_mib
+            .filter(|ram| {
+                (crate::settings::MIN_RAM_MIB..=crate::settings::MAX_RAM_MIB).contains(ram)
+            })
+            .or_else(|| (self.id == "cobbleverse").then_some(6144))
+    }
+
+    pub fn local_archive(&self, data: &Path, revision: &str) -> Option<PathBuf> {
+        if !is_hex(revision, 40) && !is_hex(revision, 64) {
+            return None;
+        }
+        let cached = data
+            .join("downloads")
+            .join(format!("{}.zip", revision.to_ascii_lowercase()));
+        if cached.is_file() {
+            return Some(cached);
+        }
+        self.local
+            .as_ref()
+            .filter(|path| self.fingerprint().eq_ignore_ascii_case(revision) && path.is_file())
+            .cloned()
+    }
+
     fn validate(&self) -> Result<()> {
         let id_is_valid = self.id.len() <= 60
             && self
@@ -113,6 +143,7 @@ impl Entry {
                 || "Vanilla".into(),
                 |(_, name, version)| format!("{name} {version}"),
             ),
+            recommended_ram_mib: None,
             sha256: if is_hex(&revision, 64) {
                 revision.clone()
             } else {
@@ -125,6 +156,7 @@ impl Entry {
             },
             url: None,
             logo: None,
+            gallery: Vec::new(),
             installed_only: local.is_none(),
             local,
         };
@@ -152,7 +184,7 @@ impl Entry {
         data: &Path,
         http: &Agent,
         policy: ArchivePolicy,
-        report: &impl Fn(String),
+        report: &impl Fn(Message),
     ) -> Result<PathBuf> {
         ensure!(
             !self.installed_only,
@@ -175,8 +207,21 @@ impl Entry {
         }
         let default_url = format!("{REPO}/{}.zip", self.id);
         let url = self.url.as_deref().unwrap_or(&default_url);
-        report(format!("Descargando el ZIP de {}…", self.name));
-        let temporary = network::download(http, url, &directory, &self.name)?;
+        report(Message::new(
+            format!("Descargando el ZIP de {}...", self.name),
+            format!("Downloading the ZIP for {}...", self.name),
+        ));
+        let temporary =
+            network::download_progress(http, url, &directory, &self.name, &|progress| {
+                report(
+                    Message::new("Descargando el modpack...", "Downloading the modpack...")
+                        .with_progress(progress),
+                );
+            })?;
+        report(Message::new(
+            "Verificando el ZIP...",
+            "Verifying the ZIP...",
+        ));
         ensure!(
             self.verify(temporary.path())?,
             "El archivo descargado no coincide con el catálogo. Actualiza y vuelve a intentarlo."
@@ -200,22 +245,74 @@ struct GitHubFile {
     kind: String,
 }
 
+fn load_vps(http: &Agent) -> Result<Vec<Entry>> {
+    let mut response = http
+        .get(VPS_CATALOG)
+        .config()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()
+        .context("No se pudo consultar el catálogo de la VPS")?;
+    let entries: Vec<Entry> = network::parse_json(response.body_mut().as_reader())?;
+    validate(&entries)?;
+    ensure!(
+        entries.iter().all(|entry| entry.url.is_some()),
+        "El catálogo de la VPS contiene modpacks sin enlace de descarga."
+    );
+    Ok(entries)
+}
+
+fn hosted_on_vps(entry: &Entry) -> bool {
+    entry
+        .url
+        .as_deref()
+        .is_some_and(|url| url.starts_with(VPS_PACKS))
+}
+
+pub fn latest_vps_entry(entry: &Entry, data: &Path) -> Option<Entry> {
+    if !hosted_on_vps(entry) {
+        return None;
+    }
+    let http = network::agent();
+    let remote = load_vps(&http).ok()?;
+    let latest = remote
+        .iter()
+        .find(|candidate| {
+            candidate.id == entry.id
+                && !candidate
+                    .fingerprint()
+                    .eq_ignore_ascii_case(entry.fingerprint())
+        })?
+        .clone();
+    let cache = data.join("catalog.json");
+    let mut entries = File::open(&cache)
+        .ok()
+        .and_then(|file| network::parse_json::<Vec<Entry>>(file).ok())
+        .filter(|entries| validate(entries).is_ok())
+        .unwrap_or_default();
+    merge_vps(&mut entries, remote);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&entries) {
+        let _ = files::atomic_write(&cache, &bytes);
+    }
+    Some(latest)
+}
+
+fn merge_vps(entries: &mut Vec<Entry>, vps: Vec<Entry>) {
+    let vps_ids: HashSet<_> = vps.iter().map(|entry| entry.id.as_str()).collect();
+    entries.retain(|entry| !vps_ids.contains(entry.id.as_str()) && !hosted_on_vps(entry));
+    entries.extend(vps);
+}
+
 fn load_remote() -> Result<Vec<Entry>> {
     let http = network::agent();
-    let vps = network::json::<Vec<Entry>>(&http, VPS_CATALOG).and_then(|entries| {
-        validate(&entries)?;
-        ensure!(
-            entries.iter().all(|entry| entry.url.is_some()),
-            "El catálogo de la VPS contiene modpacks sin enlace de descarga."
-        );
-        Ok(entries)
+    let vps = load_vps(&http);
+    let github = load_github(&http).map(|mut entries| {
+        entries.retain(|entry| !hosted_on_vps(entry));
+        entries
     });
-    let github = load_github(&http);
     match (vps, github) {
         (Ok(vps), Ok(mut github)) => {
-            let vps_ids: HashSet<_> = vps.iter().map(|entry| entry.id.as_str()).collect();
-            github.retain(|entry| !vps_ids.contains(entry.id.as_str()));
-            github.extend(vps);
+            merge_vps(&mut github, vps);
             Ok(github)
         }
         (Ok(vps), Err(_)) => Ok(vps),
@@ -266,10 +363,12 @@ fn load_github(http: &Agent) -> Result<Vec<Entry>> {
             version: String::new(),
             minecraft: String::new(),
             loader: String::new(),
+            recommended_ram_mib: None,
             sha256: String::new(),
             git_blob_sha1: file.sha,
             url: None,
             logo,
+            gallery: Vec::new(),
             installed_only: false,
             local: None,
         };
@@ -311,10 +410,12 @@ fn read_local(path: &Path) -> Result<Entry> {
         version: manifest.version,
         minecraft: components.game,
         loader,
+        recommended_ram_mib: None,
         sha256: files::sha256(path)?,
         git_blob_sha1: files::git_blob_sha1(path)?,
         url: None,
         logo: None,
+        gallery: Vec::new(),
         installed_only: false,
         local: Some(path.to_owned()),
     };
@@ -374,7 +475,7 @@ pub fn publish(folder: &Path) -> Result<usize> {
 
 pub struct Catalog {
     pub entries: Vec<Entry>,
-    pub notice: String,
+    pub notices: Vec<Message>,
 }
 
 pub fn load(root: &Path, local_only: bool) -> Catalog {
@@ -386,7 +487,13 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
             Ok(remote) => {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&remote) {
                     if let Err(error) = files::atomic_write(&cache, &bytes) {
-                        notices.push(format!("No se pudo guardar el catálogo: {error:#}"));
+                        notices.push(
+                            Message::new(
+                                "No se pudo guardar el catalogo.",
+                                "Could not save the catalog.",
+                            )
+                            .with_detail(format!("{error:#}")),
+                        );
                     }
                 }
                 remote
@@ -396,9 +503,10 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
                     .downcast_ref::<ureq::Error>()
                     .is_some_and(|error| matches!(error, ureq::Error::StatusCode(404)));
                 if cache.is_file() {
-                    notices.push(
-                        "Catálogo sin conexión. Se muestra la última versión guardada.".into(),
-                    );
+                    notices.push(Message::new(
+                        "Sin conexion. Se muestra el catalogo guardado.",
+                        "Offline. Showing the saved catalog.",
+                    ));
                     File::open(&cache)
                         .ok()
                         .and_then(|file| network::parse_json::<Vec<Entry>>(file).ok())
@@ -406,9 +514,16 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
                         .unwrap_or_default()
                 } else {
                     notices.push(if unpublished {
-                        "El catálogo remoto aún no está publicado.".into()
+                        Message::new(
+                            "El catalogo remoto no esta publicado.",
+                            "The remote catalog has not been published.",
+                        )
                     } else {
-                        format!("No se pudo cargar el catálogo remoto: {error:#}")
+                        Message::new(
+                            "No se pudo cargar el catalogo remoto.",
+                            "Could not load the remote catalog.",
+                        )
+                        .with_detail(format!("{error:#}"))
                     });
                     Vec::new()
                 }
@@ -423,6 +538,8 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
                     Ok(mut entry) => {
                         if let Some(remote) = entries.get(&entry.id) {
                             entry.logo.clone_from(&remote.logo);
+                            entry.gallery.clone_from(&remote.gallery);
+                            entry.recommended_ram_mib = remote.recommended_ram_mib;
                             if remote.url.is_some() {
                                 let same_archive = if remote.sha256.is_empty() {
                                     entry
@@ -434,19 +551,33 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
                                 if !same_archive {
                                     continue;
                                 }
-                                entry.url.clone_from(&remote.url);
+                                let local = entry.local.take();
+                                entry = remote.clone();
+                                entry.local = local;
                             }
                         }
                         entries.insert(entry.id.clone(), entry);
                     }
-                    Err(error) => notices.push(format!(
-                        "{}: {error:#}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )),
+                    Err(error) => {
+                        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                        notices.push(
+                            Message::new(
+                                format!("No se pudo leer {filename}."),
+                                format!("Could not read {filename}."),
+                            )
+                            .with_detail(format!("{error:#}")),
+                        );
+                    }
                 }
             }
         }
-        Err(error) => notices.push(format!("No se pudo leer modpacks/: {error:#}")),
+        Err(error) => notices.push(
+            Message::new(
+                "No se pudo leer la carpeta modpacks.",
+                "Could not read the modpacks folder.",
+            )
+            .with_detail(format!("{error:#}")),
+        ),
     }
     let downloads = root.join("data/downloads");
     if let Ok(instances) = fs::read_dir(root.join("data/prism/instances")) {
@@ -470,8 +601,5 @@ pub fn load(root: &Path, local_only: bool) -> Catalog {
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.id.cmp(&right.id))
     });
-    Catalog {
-        entries,
-        notice: notices.join("\n"),
-    }
+    Catalog { entries, notices }
 }

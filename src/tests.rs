@@ -108,6 +108,64 @@ fn catalogue_installs_separate_instances_and_repairs_only_selected_pack() -> Res
 }
 
 #[test]
+fn update_restores_required_mods_and_keeps_existing_worlds() -> Result<()> {
+    let temp = TempDir::new()?;
+    let packs = temp.path().join("modpacks");
+    fs::create_dir(&packs)?;
+    let zip = packs.join("create-plus.zip");
+    test_pack(
+        &zip,
+        "Create+",
+        &[
+            ("mods/missing.jar", b"required"),
+            ("mods/changed.jar", b"v1"),
+        ],
+        false,
+    )?;
+    let app = Portable::new(temp.path().to_owned())?;
+    let initial = catalog::load(temp.path(), true).entries.remove(0);
+    app.setup(&initial, ArchivePolicy::Reuse, &|_| {})?;
+    let game = app.instance("create-plus").join("minecraft");
+    fs::create_dir_all(game.join("saves/demo"))?;
+    fs::write(game.join("saves/demo/level.dat"), b"world")?;
+    fs::remove_file(game.join("mods/missing.jar"))?;
+    fs::write(game.join("mods/changed.jar"), b"v0")?;
+    fs::write(game.join("mods/custom.jar"), b"custom")?;
+
+    let inventory = app.mod_inventory(&initial, true)?;
+    assert_eq!(inventory.missing, ["missing.jar"]);
+    assert_eq!(inventory.changed, ["changed.jar"]);
+    assert_eq!(inventory.external, ["custom.jar"]);
+    assert!(inventory.needs_repair());
+
+    test_pack(
+        &zip,
+        "Create+",
+        &[
+            ("mods/missing.jar", b"required"),
+            ("mods/changed-v2.jar", b"v2"),
+        ],
+        false,
+    )?;
+    let latest = catalog::load(temp.path(), true).entries.remove(0);
+    assert_ne!(
+        app.installed(&latest).as_deref(),
+        Some(latest.fingerprint())
+    );
+    app.setup(&latest, ArchivePolicy::Reuse, &|_| {})?;
+
+    assert_eq!(
+        app.installed(&latest).as_deref(),
+        Some(latest.fingerprint())
+    );
+    assert!(!app.mod_inventory(&latest, true)?.needs_repair());
+    assert!(!game.join("mods/changed.jar").exists());
+    assert_eq!(fs::read(game.join("mods/changed-v2.jar"))?, b"v2");
+    assert_eq!(fs::read(game.join("saves/demo/level.dat"))?, b"world");
+    Ok(())
+}
+
+#[test]
 fn prepared_curseforge_pack_installs_its_referenced_mods_without_api_key() -> Result<()> {
     let temp = TempDir::new()?;
     let input = temp.path().join("export.zip");
@@ -193,5 +251,29 @@ fn rejects_windows_aliases_and_zip_traversal() -> Result<()> {
         files::git_blob_sha1(&blob)?,
         "ce013625030ba8dba906f756967f9e9ca394464a"
     );
+    Ok(())
+}
+
+#[test]
+fn linked_modpack_rejects_paths_outside_mods_and_shaderpacks() -> Result<()> {
+    let temp = TempDir::new()?;
+    let archive = temp.path().join("linked.zip");
+    let mut zip = ZipWriter::new(File::create(&archive)?);
+    zip.start_file("manifest.json", SimpleFileOptions::default())?;
+    serde_json::to_writer(
+        &mut zip,
+        &serde_json::json!({
+            "name": "Linked", "version": "1.0", "manifestType": "mpmMinecraftModpack", "manifestVersion": 1,
+            "minecraft": { "version": "1.21.1", "modLoaders": [{ "id": "neoforge-21.1.233", "primary": true }] },
+            "overrides": "overrides", "files": [],
+            "mpmDownloads": [{
+                "path": "mods/../options.txt",
+                "url": "https://cdn.modrinth.com/data/test",
+                "sha256": "0".repeat(64),
+            }],
+        }),
+    )?;
+    zip.finish()?;
+    assert!(pack::manifest(&archive).is_err());
     Ok(())
 }

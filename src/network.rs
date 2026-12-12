@@ -1,10 +1,7 @@
+use crate::progress::{self, Meter, Progress};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
-use std::{
-    io::{self, Read},
-    path::Path,
-    time::Duration,
-};
+use std::{io::Read, path::Path, time::Duration};
 use tempfile::NamedTempFile;
 use ureq::{
     Agent,
@@ -56,6 +53,16 @@ pub fn https(url: &str) -> Result<()> {
 }
 
 pub fn download(http: &Agent, url: &str, folder: &Path, label: &str) -> Result<NamedTempFile> {
+    download_progress(http, url, folder, label, &|_| {})
+}
+
+pub fn download_progress(
+    http: &Agent,
+    url: &str,
+    folder: &Path,
+    label: &str,
+    report: &impl Fn(Progress),
+) -> Result<NamedTempFile> {
     https(url)?;
     let mut reply = http
         .get(url)
@@ -69,8 +76,19 @@ pub fn download(http: &Agent, url: &str, folder: &Path, label: &str) -> Result<N
             }
             _ => anyhow::anyhow!("Error de red al descargar {label}"),
         })?;
+    let total = reply
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let mut meter = Meter::new(total);
     let mut output = NamedTempFile::new_in(folder)?;
-    io::copy(&mut reply.body_mut().as_reader(), &mut output)
-        .with_context(|| format!("Descarga incompleta: {label}"))?;
+    report(meter.snapshot());
+    progress::copy(reply.body_mut().as_reader(), &mut output, &mut |amount| {
+        if let Some(progress) = meter.advance(amount) {
+            report(progress);
+        }
+    })
+    .with_context(|| format!("Descarga incompleta: {label}"))?;
+    report(meter.snapshot());
     Ok(output)
 }

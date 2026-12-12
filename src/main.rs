@@ -3,10 +3,14 @@
 mod artwork;
 mod catalog;
 mod files;
+mod language;
+mod multiplayer;
 mod network;
 mod offline;
 mod pack;
+mod progress;
 mod runtime;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -18,7 +22,7 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("{error:#}");
         if std::env::args_os().len() <= 1 {
-            show_error(&format!("{error:#}"));
+            show_error(&language::without_accents(format!("{error:#}")));
         }
         std::process::exit(1);
     }

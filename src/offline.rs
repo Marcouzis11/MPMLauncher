@@ -1,4 +1,4 @@
-use crate::pack::Components;
+use crate::{language::Message, pack::Components, settings::PackSettings};
 use anyhow::{Context, Result, ensure};
 use crust_core::{
     authenticator::{Account, Yggdrasil},
@@ -37,7 +37,8 @@ pub fn launch(
     root: &Path,
     id: &str,
     nickname: &str,
-    report: impl Fn(String) + Send + Sync + 'static,
+    settings: &PackSettings,
+    report: impl Fn(Message) + Send + Sync + 'static,
 ) -> Result<Child> {
     ensure!(
         valid_nickname(nickname),
@@ -48,7 +49,10 @@ pub fn launch(
     options.instance = Some(format!("{id}/minecraft"));
     options.download_concurrency = 16;
     options.timeout = Duration::from_secs(45);
-    options.memory.max = "4G".to_owned();
+    options.memory.max = format!("{}M", settings.max_ram_mib);
+    options.memory.min = format!("{}M", settings.initial_ram_mib);
+    options.screen.width = settings.custom_window.then_some(settings.width);
+    options.screen.height = settings.custom_window.then_some(settings.height);
     if let Some((_, loader, version)) = components.loader {
         let kind = LoaderKind::parse(loader).context("Cargador no compatible")?;
         options.loader.kind = Some(kind);
@@ -57,7 +61,10 @@ pub fn launch(
         options.loader.path = format!("loader/{id}");
     }
 
-    report("Comprobando Minecraft, el cargador y Java…".into());
+    report(Message::new(
+        "Comprobando Minecraft, el cargador y Java...",
+        "Checking Minecraft, the mod loader and Java...",
+    ));
     let started = Mutex::new(None::<Instant>);
     let launch = Launch::new(options, account(nickname))?.with_events(Arc::new(move |event| {
         let message = match event {
@@ -65,9 +72,14 @@ pub fn launch(
                 downloaded, total, ..
             } if total > 0 => {
                 let percent = downloaded.saturating_mul(100) / total;
-                format!("Descargando archivos del juego… {percent} %")
+                Message::new(
+                    format!("Descargando archivos del juego... {percent}%"),
+                    format!("Downloading game files... {percent}%"),
+                )
             }
-            Event::Patch(_) => "Preparando el cargador…".into(),
+            Event::Patch(_) => {
+                Message::new("Preparando el cargador...", "Setting up the mod loader...")
+            }
             _ => return,
         };
         if let Ok(mut last) = started.lock()

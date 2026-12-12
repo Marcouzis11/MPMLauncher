@@ -1,3 +1,4 @@
+use crate::progress;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,6 +67,15 @@ pub fn extract(
     root: &Path,
     prefix: &str,
 ) -> Result<()> {
+    extract_progress(archive, root, prefix, &mut |_| {})
+}
+
+pub fn extract_progress(
+    archive: &mut ZipArchive<impl Read + io::Seek>,
+    root: &Path,
+    prefix: &str,
+    on_read: &mut impl FnMut(u64),
+) -> Result<()> {
     let mut written = HashSet::new();
     for index in 0..archive.len() {
         let mut member = archive.by_index(index)?;
@@ -103,7 +113,7 @@ pub fn extract(
             .open(&destination)
             .with_context(|| format!("No se pudo extraer {}", destination.display()))?;
         let expected = member.size();
-        let written = io::copy(&mut member, &mut output)?;
+        let written = progress::copy(&mut member, &mut output, on_read)?;
         ensure!(
             written == expected,
             "Archivo incompleto: {}",

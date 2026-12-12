@@ -1,6 +1,9 @@
 use crate::{
     catalog::{ArchivePolicy, Entry},
-    files, network, offline, pack,
+    files,
+    language::Message,
+    multiplayer, network, offline, pack,
+    settings::{PackSettings, SystemMemory},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -62,11 +65,19 @@ impl Portable {
         fs::read_to_string(instance.join(".mpm-revision")).ok()
     }
 
+    pub fn mod_inventory(&self, entry: &Entry, verify_all: bool) -> Result<pack::ModInventory> {
+        let revision = self
+            .installed(entry)
+            .context("El modpack no esta instalado")?;
+        let archive = entry.local_archive(&self.data, &revision);
+        pack::inventory(&self.instance(&entry.id), archive.as_deref(), verify_all)
+    }
+
     pub fn setup(
         &self,
         entry: &Entry,
         policy: ArchivePolicy,
-        report: &impl Fn(String),
+        report: &impl Fn(Message),
     ) -> Result<()> {
         ensure!(
             !self.game_running(),
@@ -78,7 +89,10 @@ impl Portable {
         if journal.is_file() {
             recover_instance(&journal, &backup_folder, &target, &entry.id)?;
         }
-        report("Comprobando el archivo del modpack…".into());
+        report(Message::new(
+            "Comprobando el ZIP del modpack...",
+            "Checking the modpack ZIP...",
+        ));
         let source = entry.archive(&self.data, &network::agent(), policy, report)?;
         let prism = self.prism_data();
         fs::create_dir_all(prism.join("instances"))?;
@@ -96,6 +110,11 @@ impl Portable {
             key.as_deref().map(str::trim),
             report,
         )?;
+        multiplayer::add_rosargenta(&temporary.path().join("minecraft"))?;
+        report(Message::new(
+            "Finalizando la instalacion...",
+            "Finishing installation...",
+        ));
         files::atomic_write(
             &temporary.path().join(".mpm-revision"),
             entry.fingerprint().as_bytes(),
@@ -114,6 +133,40 @@ impl Portable {
         Ok(())
     }
 
+    pub fn uninstall(&self, entry: &Entry) -> Result<()> {
+        ensure!(
+            !self.game_running(),
+            "Cierra Minecraft y Prism para desinstalar."
+        );
+        let target = self.instance(&entry.id);
+        let backups = self.data.join("backups");
+        let journal = self.data.join(format!("recovery-{}.txt", entry.id));
+        if journal.is_file() {
+            recover_instance(&journal, &backups, &target, &entry.id)?;
+        }
+        ensure!(
+            self.installed(entry).is_some(),
+            "El modpack no esta instalado."
+        );
+        let data = self.data.canonicalize()?;
+        let target = target.canonicalize()?;
+        ensure!(
+            target == data.join("prism/instances").join(&entry.id),
+            "La instancia queda fuera de la carpeta portable."
+        );
+        let staging = data.join("staging");
+        fs::create_dir_all(&staging)?;
+        ensure!(
+            staging.canonicalize()? == staging,
+            "La carpeta temporal esta redirigida."
+        );
+        let removal = TempDir::new_in(staging)?;
+        // Detach the instance first so a partial delete cannot leave it marked as installed.
+        fs::rename(target, removal.path().join("instance"))
+            .context("No se pudo mover la instancia para borrarla")?;
+        removal.close().context("El modpack se quito de Instalados, pero no se pudieron borrar todos sus archivos temporales")
+    }
+
     pub fn nickname(&self) -> String {
         fs::read_to_string(self.data.join("nickname.txt"))
             .ok()
@@ -125,7 +178,7 @@ impl Portable {
         &self,
         entry: &Entry,
         nickname: &str,
-        report: impl Fn(String) + Send + Sync + 'static,
+        report: impl Fn(Message) + Send + Sync + 'static,
     ) -> Result<()> {
         ensure!(
             offline::valid_nickname(nickname),
@@ -135,14 +188,19 @@ impl Portable {
             !self.game_running(),
             "Ya hay una sesión de Minecraft abierta."
         );
+        multiplayer::add_rosargenta(&self.instance(&entry.id).join("minecraft"))?;
         files::atomic_write(&self.data.join("nickname.txt"), nickname.as_bytes())?;
-        let child = offline::launch(&self.prism_data(), &entry.id, nickname, report)?;
+        let settings = PackSettings::load(&self.data, entry, SystemMemory::detect())?;
+        let child = offline::launch(&self.prism_data(), &entry.id, nickname, &settings, report)?;
         self.track_game(child, "minecraft.pid")
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn engine(&self, report: &impl Fn(String)) -> Result<PathBuf> {
-        report("Comprobando Prism Launcher portátil…".into());
+    fn engine(&self, report: &impl Fn(Message)) -> Result<PathBuf> {
+        report(Message::new(
+            "Comprobando Prism Launcher...",
+            "Checking Prism Launcher...",
+        ));
         let directory = self.data.join(format!("prism-launcher-{PRISM_VERSION}"));
         let binary = directory.join("prismlauncher.exe");
         if binary.is_file() {
@@ -175,21 +233,24 @@ impl Portable {
     }
 
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    fn engine(&self, _report: &impl Fn(String)) -> Result<PathBuf> {
+    fn engine(&self, _report: &impl Fn(Message)) -> Result<PathBuf> {
         anyhow::bail!("Esta edición portátil incluye soporte de juego para Windows x64.")
     }
 
-    pub fn launch_premium(&self, entry: &Entry, report: &impl Fn(String)) -> Result<()> {
+    pub fn launch_premium(&self, entry: &Entry, report: &impl Fn(Message)) -> Result<()> {
         ensure!(
             !self.game_running(),
             "Ya hay una sesión de Minecraft o Prism abierta."
         );
+        multiplayer::add_rosargenta(&self.instance(&entry.id).join("minecraft"))?;
         let launcher = self.engine(report)?;
         let prism = self.prism_data();
         let config = prism.join("prismlauncher.cfg");
         if !config.exists() {
             files::atomic_write(&config, b"Language=es\nAutomaticJavaSwitch=true\nAutomaticJavaDownload=true\nQuitAfterGameStop=true\n")?;
         }
+        PackSettings::load(&self.data, entry, SystemMemory::detect())?
+            .apply_prism(&self.instance(&entry.id).join("instance.cfg"))?;
         let mut command = Command::new(&launcher);
         command
             .current_dir(
@@ -220,6 +281,18 @@ impl Portable {
 
     pub fn open_instance(&self, entry: &Entry) -> Result<()> {
         let folder = self.instance(&entry.id).join("minecraft");
+        self.open_folder(&folder)
+    }
+
+    pub fn open_mods(&self, entry: &Entry) -> Result<()> {
+        let instance = self.instance(&entry.id).join("minecraft");
+        ensure!(instance.is_dir(), "La instancia no esta instalada");
+        let mods = instance.join("mods");
+        fs::create_dir_all(&mods)?;
+        self.open_folder(&mods)
+    }
+
+    fn open_folder(&self, folder: &Path) -> Result<()> {
         ensure!(
             folder.is_dir(),
             "La carpeta de la instancia todavía no existe"
@@ -232,7 +305,7 @@ impl Portable {
             "xdg-open"
         };
         Command::new(file_manager)
-            .arg(&folder)
+            .arg(folder)
             .spawn()
             .with_context(|| format!("No se pudo abrir {}", folder.display()))?;
         Ok(())
