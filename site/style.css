@@ -1,0 +1,98 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: #151217;
+  color: #fff6ef;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+
+.landing {
+  display: grid;
+  align-items: center;
+  min-height: 100svh;
+  padding-block: 64px;
+  background-image: linear-gradient(90deg, #151217 0%, #151217e8 27%, #15121748 65%, #15121722 100%),
+    url("assets/basalt-valley.jpg");
+  background-position: center, center right;
+  background-repeat: no-repeat;
+  background-size: cover;
+}
+
+.content {
+  width: min(100% - 96px, 1200px);
+  margin-inline: auto;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+  color: #ffbe9e;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.brand img { display: block; }
+
+h1 {
+  margin: 0;
+  font-size: clamp(2.6rem, 7.6vw, 6.25rem);
+  font-weight: 800;
+  letter-spacing: -.065em;
+  line-height: 1.02;
+}
+
+.intro {
+  max-width: 400px;
+  margin: 22px 0 30px;
+  color: #e4d7d8;
+  font-size: clamp(1.05rem, 2vw, 1.25rem);
+  line-height: 1.55;
+}
+
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 62px;
+  padding: 12px 20px;
+  border-radius: 7px;
+  background: #ffae79;
+  color: #23131a;
+  font-size: 1.05rem;
+  font-weight: 750;
+  line-height: 1.3;
+  text-decoration: none;
+}
+
+.download:hover { background: #ffc19b; }
+.download:focus-visible { outline: 2px solid #fff6ef; outline-offset: 5px; }
+.download small { display: block; margin-top: 2px; font-size: .8125rem; font-weight: 600; }
+.arrow { font-size: 1.65rem; line-height: 1; }
+
+.linux {
+  margin: 17px 0 0;
+  color: #dfd2db;
+  font-size: .9375rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 640px) {
+  .landing {
+    align-items: start;
+    padding-block: clamp(150px, 32svh, 250px) 48px;
+    background-image: linear-gradient(180deg, #15121715 0%, #151217e8 280px, #151217 420px),
+      url("assets/basalt-valley.jpg");
+    background-position: center, 77% top;
+    background-size: cover, auto 430px;
+  }
+
+  .content { width: calc(100% - 40px); }
+  .brand { margin-bottom: 17px; }
+  .intro { margin: 17px 0 24px; }
+}
