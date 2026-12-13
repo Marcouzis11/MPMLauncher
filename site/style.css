@@ -55,6 +55,12 @@ h1 {
   line-height: 1.55;
 }
 
+.downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
 .download {
   display: inline-flex;
   align-items: center;
@@ -76,6 +82,7 @@ h1 {
 .arrow { font-size: 1.65rem; line-height: 1; }
 
 .linux {
+  max-width: 480px;
   margin: 17px 0 0;
   color: #dfd2db;
   font-size: .9375rem;

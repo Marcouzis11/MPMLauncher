@@ -62,6 +62,7 @@ pub fn zip_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
 pub fn extract(
     archive: &mut ZipArchive<impl Read + io::Seek>,
     root: &Path,

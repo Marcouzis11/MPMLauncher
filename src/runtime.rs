@@ -13,11 +13,33 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
-use zip::ZipArchive;
 
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 const PRISM_VERSION: &str = "12.0.0";
-const PRISM_FILE: &str = "PrismLauncher-Windows-MinGW-w64-Portable-12.0.0.zip";
-const PRISM_SHA256: &str = "5bbcca31731ec5e267e8492899f51f983b4ee2ba79e220d1ba467c651073e593";
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+struct PrismRelease {
+    archive: &'static str,
+    sha256: &'static str,
+    directory: &'static str,
+    executable: &'static str,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+const PRISM_RELEASE: PrismRelease = PrismRelease {
+    archive: "PrismLauncher-Windows-MinGW-w64-Portable-12.0.0.zip",
+    sha256: "5bbcca31731ec5e267e8492899f51f983b4ee2ba79e220d1ba467c651073e593",
+    directory: "prism-launcher",
+    executable: "prismlauncher.exe",
+};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PRISM_RELEASE: PrismRelease = PrismRelease {
+    archive: "PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz",
+    sha256: "2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb",
+    directory: "prism-launcher-linux",
+    executable: "PrismLauncher",
+};
 
 #[derive(Clone)]
 pub struct Portable {
@@ -195,19 +217,22 @@ impl Portable {
         self.track_game(child, "minecraft.pid")
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     fn engine(&self, report: &impl Fn(Message)) -> Result<PathBuf> {
         report(Message::new(
             "Comprobando Prism Launcher...",
             "Checking Prism Launcher...",
         ));
-        let directory = self.data.join(format!("prism-launcher-{PRISM_VERSION}"));
-        let binary = directory.join("prismlauncher.exe");
+        let release = PRISM_RELEASE;
+        let directory_name = format!("{}-{PRISM_VERSION}", release.directory);
+        let directory = self.data.join(&directory_name);
+        let binary = directory.join(release.executable);
         if binary.is_file() {
             return Ok(binary);
         }
         let url = format!(
-            "https://github.com/PrismLauncher/PrismLauncher/releases/download/{PRISM_VERSION}/{PRISM_FILE}"
+            "https://github.com/PrismLauncher/PrismLauncher/releases/download/{PRISM_VERSION}/{}",
+            release.archive
         );
         let temporary = network::download(
             &network::agent(),
@@ -216,25 +241,32 @@ impl Portable {
             "Prism Launcher portátil",
         )?;
         ensure!(
-            files::sha256(temporary.path())? == PRISM_SHA256,
+            files::sha256(temporary.path())? == release.sha256,
             "El SHA-256 de Prism Launcher no coincide"
         );
         let stage = TempDir::new_in(&self.data)?;
-        files::extract(&mut ZipArchive::new(temporary.reopen()?)?, stage.path(), "")?;
+        #[cfg(windows)]
+        files::extract(
+            &mut zip::ZipArchive::new(temporary.reopen()?)?,
+            stage.path(),
+            "",
+        )?;
+        #[cfg(target_os = "linux")]
+        tar::Archive::new(flate2::read::GzDecoder::new(temporary.reopen()?))
+            .unpack(stage.path())
+            .context("No se pudo extraer Prism Launcher")?;
         ensure!(
-            stage.path().join("prismlauncher.exe").is_file(),
+            stage.path().join(release.executable).is_file(),
             "El archivo de Prism no incluye su ejecutable"
         );
-        let prior = self
-            .data
-            .join(format!("prism-launcher-{PRISM_VERSION}.previous"));
+        let prior = self.data.join(format!("{directory_name}.previous"));
         files::replace_directory(stage.path(), &directory, &prior)?;
         Ok(binary)
     }
 
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
     fn engine(&self, _report: &impl Fn(Message)) -> Result<PathBuf> {
-        anyhow::bail!("Esta edición portátil incluye soporte de juego para Windows x64.")
+        anyhow::bail!("El modo Premium está disponible en Windows y Linux x86_64.")
     }
 
     pub fn launch_premium(&self, entry: &Entry, report: &impl Fn(Message)) -> Result<()> {
@@ -252,12 +284,16 @@ impl Portable {
         PackSettings::load(&self.data, entry, SystemMemory::detect())?
             .apply_prism(&self.instance(&entry.id).join("instance.cfg"))?;
         let mut command = Command::new(&launcher);
+        #[cfg(windows)]
+        command.current_dir(
+            launcher
+                .parent()
+                .context("No se encontró la carpeta de Prism")?,
+        );
+        // Prism's Linux wrapper adds its own --dir when run from its portable folder.
+        #[cfg(target_os = "linux")]
+        command.current_dir(&prism);
         command
-            .current_dir(
-                launcher
-                    .parent()
-                    .context("No se encontró la carpeta de Prism")?,
-            )
             .arg("--dir")
             .arg(&prism)
             .arg("--launch")
@@ -267,15 +303,15 @@ impl Portable {
     }
 
     fn track_game(&self, mut child: Child, pid_file: &str) -> Result<()> {
-        if let Err(error) =
-            files::atomic_write(&self.data.join(pid_file), child.id().to_string().as_bytes())
+        if let Err(error) = process_record(child.id())
+            .and_then(|record| files::atomic_write(&self.data.join(pid_file), record.as_bytes()))
         {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error).context("No se pudo guardar el estado de la sesión");
         }
         // The OS process remains alive even if the catalogue window is closed.
-        drop(child);
+        detach(child);
         Ok(())
     }
 
@@ -304,10 +340,11 @@ impl Portable {
         } else {
             "xdg-open"
         };
-        Command::new(file_manager)
+        let child = Command::new(file_manager)
             .arg(folder)
             .spawn()
             .with_context(|| format!("No se pudo abrir {}", folder.display()))?;
+        detach(child);
         Ok(())
     }
 
@@ -315,17 +352,62 @@ impl Portable {
         ["minecraft.pid", "prism.pid"].iter().any(|file| {
             fs::read_to_string(self.data.join(file))
                 .ok()
-                .and_then(|value| value.parse::<u32>().ok())
-                .is_some_and(process_alive)
+                .is_some_and(|record| recorded_process_alive(&record))
         })
     }
 }
 
+fn detach(child: Child) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    #[cfg(not(target_os = "linux"))]
+    drop(child);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process(pid: u32) -> Option<(u64, bool)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The process name can contain spaces and parentheses. State and start time are fields 3 and 22.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next()?;
+    let start_time = fields.nth(18)?.parse().ok()?;
+    Some((start_time, !matches!(state, "Z" | "X" | "x")))
+}
+
+#[cfg(target_os = "linux")]
+fn process_record(pid: u32) -> Result<String> {
+    let (start_time, _) = linux_process(pid).context("No se pudo identificar el proceso")?;
+    Ok(format!("{pid} {start_time}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_record(pid: u32) -> Result<String> {
+    Ok(pid.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_process_alive(record: &str) -> bool {
+    let Some((pid, start_time)) = record.split_once(' ') else {
+        return false;
+    };
+    pid.parse()
+        .ok()
+        .and_then(linux_process)
+        .is_some_and(|(started, running)| running && start_time.parse() == Ok(started))
+}
+
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
+fn recorded_process_alive(record: &str) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_TIMEOUT},
         System::Threading::{OpenProcess, WaitForSingleObject},
+    };
+    let Ok(pid) = record.parse() else {
+        return false;
     };
     const SYNCHRONIZE: u32 = 0x0010_0000;
     // The handle is opened for synchronization only and closed on both wait outcomes.
@@ -340,8 +422,8 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
-fn process_alive(_pid: u32) -> bool {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn recorded_process_alive(_record: &str) -> bool {
     false
 }
 
@@ -361,4 +443,39 @@ fn recover_instance(journal: &Path, backups: &Path, target: &Path, id: &str) -> 
     }
     fs::remove_file(journal)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn tracks_and_reaps_a_linux_process() -> Result<()> {
+        let folder = TempDir::new()?;
+        let portable = Portable::new(folder.path().to_owned())?;
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        let input = child.stdin.take();
+
+        portable.track_game(child, "minecraft.pid")?;
+        assert!(portable.game_running());
+        assert!(!recorded_process_alive(&format!("{pid} {}", u64::MAX)));
+        drop(input);
+
+        let until = Instant::now() + Duration::from_secs(3);
+        while linux_process(pid).is_some() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(linux_process(pid).is_none());
+        assert!(!portable.game_running());
+        Ok(())
+    }
 }

@@ -1,6 +1,10 @@
 # MPMLauncher
 
-Launcher portátil en Rust para Minecraft Java en Windows x64. Abre `MPMLauncher.exe` desde cualquier carpeta con permiso de escritura. Las instancias, las descargas, las copias de seguridad y los archivos de Prism si lo usas quedan en `data/` junto al ejecutable.
+Launcher portátil en Rust para Minecraft Java en Windows y Linux de 64 bits (x86_64). Abrí `MPMLauncher.exe` en Windows o `MPMLauncher` en Linux desde una carpeta con permiso de escritura. Las instancias, las descargas, las copias de seguridad y los archivos de Prism quedan en `data/` junto al ejecutable.
+
+En Linux, extraé el ejecutable a una carpeta de tu usuario. Desde esa carpeta ejecutá `chmod +x MPMLauncher` y `./MPMLauncher`. Hace falta un escritorio con Wayland o X11 y los controladores gráficos de tu distribución. El botón para abrir carpetas usa `xdg-open` de `xdg-utils`.
+
+El binario compilado en Ubuntu 24.04 requiere glibc 2.39 o posterior y OpenSSL 3. Si tu distribución usa otras versiones, podés compilarlo desde el código fuente.
 
 ## Jugar desde MPMLauncher
 
@@ -20,7 +24,7 @@ Los tres puntos de cada modpack instalado abren sus ajustes de RAM y tamaño de 
 
 **Desinstalar** borra la instancia y sus mundos al confirmar. Para conservarlos, copiá `minecraft/saves/` de esa instancia antes de desinstalar. **Reinstalar** conserva el flujo de respaldo que indica el punto 3.
 
-**No Premium** sirve para mundos locales y servidores que aceptan perfiles sin autenticación. Para servidores que verifican cuentas Microsoft, elegí **Premium**. Ese modo usa Prism portátil para iniciar sesión con una cuenta que tenga acceso a Minecraft Java.
+**No Premium** sirve para mundos locales y servidores que aceptan perfiles sin autenticación. Para servidores que verifican cuentas Microsoft, elegí **Premium**. Ese modo descarga la edición portátil de Prism para tu sistema y la usa para iniciar sesión con una cuenta que tenga acceso a Minecraft Java.
 
 ### Solo modpacks
 
@@ -56,14 +60,20 @@ cargo run --locked -- --preparar C:\Descargas\export.zip C:\Ruta\Instancia\mods 
 
 ## Compilar
 
-Con Rust estable y la cadena de compilación de Windows instalada, ejecuta desde la raíz del repositorio:
+Usá Rust estable 1.92 o posterior. En Ubuntu o Debian, instalá las herramientas de compilación y las dependencias de OpenSSL.
 
-```powershell
+```sh
+sudo apt install build-essential pkg-config libssl-dev
+```
+
+En Windows, instalá la cadena de compilación de Rust y el SDK de Windows. Desde la raíz del repositorio, ejecutá los mismos comandos en ambos sistemas.
+
+```sh
 cargo test --locked
 cargo build --locked --release
 ```
 
-El binario queda en `target/release/mpmlauncher.exe`. Puedes renombrarlo a `MPMLauncher.exe` y abrirlo desde una carpeta independiente.
+El binario queda en `target/release/mpmlauncher` en Linux y en `target/release/mpmlauncher.exe` en Windows. Podés copiarlo a una carpeta independiente y renombrarlo a `MPMLauncher` o `MPMLauncher.exe`, según tu sistema.
 
 - [Exportar modpacks en CurseForge](https://support.curseforge.com/support/solutions/articles/9000198501-exporting-and-importing-modpacks)
 - [Archivos de datos de Prism Launcher portátil](https://prismlauncher.org/wiki/getting-started/data-location/)
